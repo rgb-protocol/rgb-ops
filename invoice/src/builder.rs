@@ -131,6 +131,19 @@ impl RgbInvoiceBuilder {
         self
     }
 
+    pub fn set_unknown_query(
+        mut self,
+        unknown_query: impl IntoIterator<Item = (String, String)>,
+    ) -> Self {
+        self.0.unknown_query = unknown_query.into_iter().collect();
+        self
+    }
+
+    pub fn add_unknown_query(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.0.unknown_query.insert(name.into(), value.into());
+        self
+    }
+
     pub fn add_transport(self, transport: &str) -> Result<Self, (Self, TransportParseError)> {
         let transport = match RgbTransport::from_str(transport) {
             Err(err) => return Err((self, err)),
