@@ -129,3 +129,4 @@ features = ["all"]
 
 [patch.crates-io]
 rgb-ascii-armor = { git = "https://github.com/rgb-protocol/rgb-ascii-armor", rev = "ac33596" }
+rgb-consensus = { git = "https://github.com/rgb-protocol/rgb-consensus", rev = "b558c7a5" }

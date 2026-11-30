@@ -56,6 +56,10 @@ pub enum BuilderError {
     /// state `{0}` provided to the builder has invalid type.
     InvalidStateType(AssignmentType),
 
+    /// cannot assign state to the null outpoint (all-zero txid, vout 0xFFFFFFFF): such a seal can
+    /// never be closed and the assigned state would be permanently lost.
+    NullSeal,
+
     /// {0} is not supported by the contract genesis.
     InvalidLayer1(Layer1),
 
@@ -560,6 +564,19 @@ impl<Seal: ExposedSeal> OperationBuilder<Seal> {
         Ok(self)
     }
 
+    /// Rejects assigning state to the null outpoint (all-zero txid, vout 0xFFFFFFFF). Such a seal
+    /// can never be closed, so the state would be permanently lost. Only revealed seals carrying a
+    /// concrete outpoint can be inspected: a witness-vout seal is never null, while a concealed
+    /// seal hides its outpoint, so one made on the null outpoint is not detected here.
+    fn ensure_not_null_seal(seal: &BuilderSeal<Seal>) -> Result<(), BuilderError> {
+        if let BuilderSeal::Revealed(seal) = seal {
+            if seal.outpoint().is_some_and(|outpoint| outpoint.is_null()) {
+                return Err(BuilderError::NullSeal);
+            }
+        }
+        Ok(())
+    }
+
     fn add_owned_state_raw(
         self,
         type_id: AssignmentType,
@@ -593,6 +610,7 @@ impl<Seal: ExposedSeal> OperationBuilder<Seal> {
         }
 
         let seal = seal.into();
+        Self::ensure_not_null_seal(&seal)?;
         match self.rights.get_mut(&type_id) {
             Some(assignments) => {
                 assignments.push(seal)?;
@@ -628,6 +646,7 @@ impl<Seal: ExposedSeal> OperationBuilder<Seal> {
         }
 
         let seal = seal.into();
+        Self::ensure_not_null_seal(&seal)?;
         match self.fungible.get_mut(&type_id) {
             Some(assignments) => {
                 assignments.push((seal, state))?;
@@ -663,6 +682,7 @@ impl<Seal: ExposedSeal> OperationBuilder<Seal> {
         let state_schema = self.state_schema(type_id);
         if let OwnedStateSchema::Structured(_) = *state_schema {
             let seal = seal.into();
+            Self::ensure_not_null_seal(&seal)?;
             match self.data.get_mut(&type_id) {
                 Some(assignments) => {
                     assignments.push((seal, state))?;
