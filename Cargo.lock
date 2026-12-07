@@ -1092,6 +1092,9 @@ name = "rgb-invoicing"
 version = "0.11.2-rc.2"
 dependencies = [
  "amplify",
+ "amplify_derive",
+ "amplify_num",
+ "amplify_syn",
  "fast32",
  "fluent-uri",
  "indexmap",
@@ -1108,6 +1111,9 @@ name = "rgb-ops"
 version = "0.11.2-rc.2"
 dependencies = [
  "amplify",
+ "amplify_derive",
+ "amplify_num",
+ "amplify_syn",
  "bitcoincore-rpc",
  "chrono",
  "electrum-client",

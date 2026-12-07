@@ -26,6 +26,10 @@ indexmap = { workspace = true }
 fluent-uri = "0.3.2"
 percent-encoding = "2.3.2"
 serde_crate = { workspace = true, optional = true }
+# not used directly: pin amplify dependencies to avoid unreviewed updates
+amplify_derive = { workspace = true }
+amplify_num = { workspace = true }
+amplify_syn = { workspace = true }
 
 [features]
 default = []
