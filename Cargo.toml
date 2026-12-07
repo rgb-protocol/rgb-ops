@@ -23,7 +23,7 @@ license = "Apache-2.0"
 [workspace.dependencies]
 amplify = "=4.8.1"
 rgb-ascii-armor = "1.0.6"
-baid64 = "=0.4.1"
+baid64 = { package = "rgb-baid64", version = "1.0.0" }
 bitcoincore-rpc = "0.19.0"
 electrum-client = "0.25.0"
 esplora-client = { version = "0.12.1", default-features = false }
@@ -129,5 +129,7 @@ features = ["all"]
 
 [patch.crates-io]
 rgb-strict-encoding = { git = "https://github.com/rgb-protocol/rgb-strict-encoding", rev = "cee846c" }
-rgb-ascii-armor = { git = "https://github.com/rgb-protocol/rgb-ascii-armor", rev = "ac33596" }
-rgb-consensus = { git = "https://github.com/rgb-protocol/rgb-consensus", rev = "b558c7a5" }
+rgb-ascii-armor = { git = "https://github.com/rgb-protocol/rgb-ascii-armor", rev = "5f20e65" }
+rgb-strict-types = { git = "https://github.com/rgb-protocol/rgb-strict-types", rev = "d717301" }
+rgb-aluvm = { git = "https://github.com/rgb-protocol/rgb-aluvm", rev = "819cce4" }
+rgb-consensus = { git = "https://github.com/rgb-protocol/rgb-consensus", rev = "0cbb85cd" }
