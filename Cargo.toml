@@ -72,7 +72,7 @@ jiff = { version = "1.1.0", default-features = false, features = [
 ] }
 serde_crate = { workspace = true, optional = true }
 serde_json = { version = "1", optional = true }
-rusqlite = { version = "0.40.2", features = ["bundled"], optional = true }
+rusqlite = { version = "0.43.0", features = ["bundled"], optional = true }
 # not used directly: pin amplify dependencies to avoid unreviewed updates
 amplify_derive = { workspace = true }
 amplify_num = { workspace = true }
