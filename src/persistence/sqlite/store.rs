@@ -806,29 +806,31 @@ impl RgbStore for SqliteStore {
         Ok(out)
     }
 
-    fn any_op_invalid(&self, opids: &BTreeSet<OpId>) -> Result<bool, Self::Error> {
-        if opids.is_empty() {
-            return Ok(false);
-        }
-        let opids: Vec<&OpId> = opids.iter().collect();
+    // overrides the provided method, which takes a handful of lookups per
+    // invalid operation, with a single statement
+    fn revalidatable_ops(&self) -> Result<BTreeMap<OpId, BundleId>, Self::Error> {
         let db = lock(&self.db)?;
-        for chunk in opids.chunks(QUERY_CHUNK) {
-            let mut params: Vec<Value> = Vec::with_capacity(chunk.len());
-            for opid in chunk {
-                params.push(Value::Blob(enc(*opid)?));
-            }
-            // LIMIT 1: the answer is whether one exists, not how many do
-            let sql = format!(
-                "SELECT 1 FROM invalid_op WHERE opid IN ({}) LIMIT 1",
-                placeholder_list(1, chunk.len())
+        // Driven by `invalid_op`, the small table: each of its rows is looked
+        // up by key in the op->bundle, bundle->witness and spend-edge indexes.
+        // CROSS JOIN is what keeps it so - SQLite does not reorder it, and
+        // with no statistics to go by it would scan `op_bundle`, every
+        // operation the store has ever seen, to probe `invalid_op` instead.
+        let mut stmt = db.conn.prepare_cached(&format!(
+            "SELECT ob.opid, ob.bundle_id FROM invalid_op i CROSS JOIN op_bundle ob ON ob.opid = \
+             i.opid WHERE EXISTS (SELECT 1 FROM bundle_witness bw JOIN witness_ord w ON w.txid = \
+             bw.txid WHERE bw.bundle_id = ob.bundle_id AND w.status <> {ORD_ARCHIVED}) AND NOT \
+             EXISTS (SELECT 1 FROM op_input oi JOIN invalid_op p ON p.opid = oi.opid WHERE \
+             oi.child_opid = ob.opid)"
+        ))?;
+        let mut rows = stmt.query([])?;
+        let mut out = BTreeMap::new();
+        while let Some(row) = rows.next()? {
+            out.insert(
+                dec::<OpId>(&row.get::<_, Vec<u8>>(0)?)?,
+                dec::<BundleId>(&row.get::<_, Vec<u8>>(1)?)?,
             );
-            let mut stmt = db.conn.prepare_cached(&sql)?;
-            let mut rows = stmt.query(params_from_iter(params.iter()))?;
-            if rows.next()?.is_some() {
-                return Ok(true);
-            }
         }
-        Ok(false)
+        Ok(out)
     }
 
     fn set_op_validity(&mut self, opid: OpId, valid: bool) -> Result<(), Self::Error> {

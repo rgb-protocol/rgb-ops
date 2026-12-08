@@ -288,6 +288,7 @@ mod test {
 
     use super::*;
     use crate::containers::{SealWitness, SpvProof};
+    use crate::persistence::store::revalidatable_ops_by_lookup;
     use crate::persistence::{
         AllocKind, AllocSeal, AllocationFilter, AllocationWrite, GlobalStateWrite, RgbStore,
         Visibility,
@@ -916,32 +917,68 @@ mod test {
         assert_eq!(whole(&store).len(), 2, "the bundle is still validly witnessed");
     }
 
-    /// The membership question and the whole-table read must agree, since the
-    /// first is what decides whether the second is worth doing.
+    /// An invalid operation is listed as one to revalidate for as long as a
+    /// witness of its bundle is valid and no operation it spends from is
+    /// invalid, and only then. The statement answering it agrees throughout
+    /// with the lookups it stands in for.
     #[test]
-    fn any_op_invalid_agrees_with_the_full_read() {
+    fn revalidatable_ops_follow_witnesses_and_parents() {
         let mut store = SqliteStore::new(shared_db());
+        let revalidatable = |store: &SqliteStore| {
+            let ops = store.revalidatable_ops().unwrap();
+            assert_eq!(ops, revalidatable_ops_by_lookup(store).unwrap());
+            ops
+        };
 
-        let invalid = OpId::strict_dumb();
-        let untouched = OpId::from([0x77; 32]);
+        let bundle = TransitionBundle::strict_dumb();
+        let bundle_id = bundle.bundle_id();
+        store.put_bundle(&bundle).unwrap();
+        // a parent and the child spending from it, both invalid, and an
+        // operation which is not
+        let (parent, child, valid) =
+            (OpId::from([1; 32]), OpId::from([2; 32]), OpId::from([3; 32]));
+        for opid in [parent, child, valid] {
+            store.put_op_bundle(opid, bundle_id).unwrap();
+        }
+        store
+            .put_op_input(Opout::new(parent, AssignmentType::strict_dumb(), 0), child, bundle_id)
+            .unwrap();
+        store.set_op_validity(parent, false).unwrap();
+        store.set_op_validity(child, false).unwrap();
+        // an operation no bundle is indexed for has no witness to be valid
+        store.set_op_validity(OpId::from([4; 32]), false).unwrap();
 
-        // nothing is invalid yet, whatever is asked about
-        assert!(!store.any_op_invalid(&bset![invalid, untouched]).unwrap());
-        assert!(store.all_invalid_ops().unwrap().is_empty());
+        // no witness at all
+        assert!(revalidatable(&store).is_empty());
 
-        store.set_op_validity(invalid, false).unwrap();
-        assert!(store.any_op_invalid(&bset![invalid]).unwrap());
-        assert!(store.any_op_invalid(&bset![invalid, untouched]).unwrap());
-        // a set the invalidation did not touch stays false even though the
-        // table is no longer empty
-        assert!(!store.any_op_invalid(&bset![untouched]).unwrap());
-        // asking about nothing is not asking whether anything is invalid
-        assert!(!store.any_op_invalid(&bset![]).unwrap());
-        assert_eq!(store.all_invalid_ops().unwrap(), bset![invalid]);
+        let witness_ids = [1u8, 2].map(|nonce| {
+            let mut witness = SealWitness::strict_dumb();
+            witness.tx.lock_time = absolute::LockTime::from_consensus(nonce as u32);
+            let id = witness.witness_id();
+            store.put_witness(&witness).unwrap();
+            store.put_bundle_witness(bundle_id, id).unwrap();
+            id
+        });
 
-        store.set_op_validity(invalid, true).unwrap();
-        assert!(!store.any_op_invalid(&bset![invalid]).unwrap());
-        assert!(store.all_invalid_ops().unwrap().is_empty());
+        // witnesses with no ord, then archived, are not valid ones
+        assert!(revalidatable(&store).is_empty());
+        for id in witness_ids {
+            store.put_witness_ord(id, WitnessOrd::Archived).unwrap();
+        }
+        assert!(revalidatable(&store).is_empty());
+
+        // one valid witness is enough for the parent. The child waits for it,
+        // and the valid operation of the same bundle is not listed
+        store
+            .put_witness_ord(witness_ids[1], WitnessOrd::Ignored)
+            .unwrap();
+        assert_eq!(revalidatable(&store), bmap! { parent => bundle_id });
+
+        // the parent valid again, it is the child's turn
+        store.set_op_validity(parent, true).unwrap();
+        assert_eq!(revalidatable(&store), bmap! { child => bundle_id });
+        store.set_op_validity(child, true).unwrap();
+        assert!(revalidatable(&store).is_empty());
     }
 
     /// Every [`WitnessOrd`] survives the trip through its columns, and the

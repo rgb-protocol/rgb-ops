@@ -142,23 +142,13 @@ enum SpvCheck {
 
 /// The update to apply to a witness ord: what re-resolving the witness against
 /// the chain found, as computed outside the store transaction which then
-/// applies it. [`WitnessOrdChange`] is what applying it means.
+/// applies it.
 struct WitnessOrdUpdate {
     /// The freshly resolved ord.
     ord: WitnessOrd,
     /// Whether the SPV proof stored for the witness failed to verify, so that
     /// it has to be dropped.
     proof_refuted: bool,
-}
-
-/// Outcome of applying a [`WitnessOrdUpdate`] to the ord of a witness.
-enum WitnessOrdChange {
-    /// The ord did not change, or changed without crossing validity.
-    Kept,
-    /// The witness became valid; carries the bundles it is known to witness.
-    BecameValid(BTreeSet<BundleId>),
-    /// The witness became invalid; carries the bundles it is known to witness.
-    BecameInvalid(BTreeSet<BundleId>),
 }
 
 /// An open store transaction, rolled back unless it is
@@ -1245,6 +1235,22 @@ impl<S: RgbStore> Stock<S> {
     /// side effect, the fresh ords of the already-known witnesses are stored
     /// and the known operations of the bundles left without a valid witness
     /// are set as invalid, together with all their descendants.
+    ///
+    /// Either way, the validity of operations is brought up to date with the
+    /// ords stored, for every bundle those witnesses anchor and not just the
+    /// ones the consignment carries.
+    ///
+    /// Any other witness the store already knows takes the ord it resolves
+    /// to, and that is on purpose also when the ord is a step down - a mined
+    /// witness resolving as tentative or archived: the resolution is the
+    /// fresher word on the chain, and holding on to the stored ord would keep
+    /// trusting a block which is no longer there.
+    ///
+    /// A witness stored as [`WitnessOrd::Ignored`] keeps that ord whatever it
+    /// resolves to, mined included, as it does when the witnesses are updated:
+    /// a consignment carrying it changes nothing about the bundles it anchors.
+    /// It stays ignored until [`Stock::update_witnesses`] is told to force it,
+    /// or [`Stock::upsert_witness`] sets another ord.
     fn consume_consignment<R: ResolveWitness, const TRANSFER: bool>(
         &mut self,
         consignment: ValidConsignment<TRANSFER>,
@@ -1264,16 +1270,11 @@ impl<S: RgbStore> Stock<S> {
         // proofs that could not be verified, with whether they were refuted;
         // unvetted status is decided inside the transaction below
         let mut unverified_proofs: BTreeMap<Txid, (SpvProof, bool)> = bmap![];
-        let mut consignment_bundles: Vec<(Txid, BundleId, BTreeSet<OpId>)> =
+        let mut consignment_bundles: Vec<(Txid, BundleId)> =
             Vec::with_capacity(consignment.bundles.len());
         for witness_bundle in consignment.bundled_witnesses() {
             let witness_id = witness_bundle.witness_id();
-            let bundle = witness_bundle.bundle();
-            consignment_bundles.push((
-                witness_id,
-                bundle.bundle_id(),
-                bundle.known_transitions_opids(),
-            ));
+            consignment_bundles.push((witness_id, witness_bundle.bundle().bundle_id()));
             if statuses.contains_key(&witness_id) {
                 continue;
             }
@@ -1304,8 +1305,9 @@ impl<S: RgbStore> Stock<S> {
         // valid, so a stale ord does not drop the bundle. This only chooses
         // what to resolve; whether the bundle still has a valid witness is
         // decided inside the transaction. Stored ords are unused: `statuses`
-        // already holds a fresher resolution
-        for (witness_id, bundle_id, _) in &consignment_bundles {
+        // already holds a fresher resolution, which the transaction sets
+        // aside for the witnesses stored as ignored
+        for (witness_id, bundle_id) in &consignment_bundles {
             if statuses
                 .get(witness_id)
                 .is_some_and(|status| status.witness_ord().is_valid())
@@ -1345,17 +1347,34 @@ impl<S: RgbStore> Stock<S> {
                 s.store.seal_of_secret(secret).map_err(StockError::Store)
             })?;
 
+            // the ords the store holds for the witnesses resolved above
+            let resolved_ids: BTreeSet<Txid> = statuses.keys().copied().collect();
+            let mut stored_ords = s
+                .store
+                .witness_ords(&resolved_ids)
+                .map_err(StockError::Store)?;
+
             // witness ords as they will be once the consignment is consumed:
             // every consignment witness, and every alternative the pre-pass
-            // re-resolved, carries its fresh resolution
+            // re-resolved, carries its fresh resolution - unless the store
+            // holds it as ignored. Such a witness is not the chain's to decide
+            // about, let alone a consignment's: its ord stays as it is, here
+            // as when the witnesses are updated, and so does the validity of
+            // every bundle it anchors
             let mut witnesses: BTreeMap<Txid, WitnessOrd> = statuses
                 .iter()
-                .map(|(id, status)| (*id, status.witness_ord()))
+                .map(|(id, status)| {
+                    let ord = match stored_ords.get(id) {
+                        Some(WitnessOrd::Ignored) => WitnessOrd::Ignored,
+                        _ => status.witness_ord(),
+                    };
+                    (*id, ord)
+                })
                 .collect();
 
             // collect the bundles left without any valid witness
             let mut bundles_without_witness: Vec<BundleId> = vec![];
-            for (witness_id, bundle_id, _) in &consignment_bundles {
+            for (witness_id, bundle_id) in &consignment_bundles {
                 if witnesses.get(witness_id).is_some_and(|ord| ord.is_valid()) {
                     continue;
                 }
@@ -1385,21 +1404,27 @@ impl<S: RgbStore> Stock<S> {
                 }
             }
 
-            // stale consignment: persist the fresh chain knowledge, then
-            // refuse. The error is returned after this transaction commits, so
-            // that knowledge is not rolled back with it
+            // persist the fresh ords of the witnesses already in the store,
+            // whether or not the consignment gets consumed: one which has
+            // become invalid takes with it every bundle it anchors, including
+            // those of other contracts and the transitions the consignment
+            // conceals, which a later update of the witnesses, finding the ord
+            // unchanged, would not weigh again
+            let mut became_invalid = bset![];
+            for (witness_id, ord) in &mut stored_ords {
+                // a refuted proof is dropped below, once the consignment is
+                // known to be consumed
+                let update = WitnessOrdUpdate {
+                    ord: witnesses[witness_id],
+                    proof_refuted: false,
+                };
+                became_invalid.extend(s.apply_witness_ord(*witness_id, ord, update)?);
+            }
+
+            // stale consignment: keep the fresh chain knowledge, then refuse.
+            // The error is returned after this transaction commits, so that
+            // knowledge is not rolled back with it
             if !bundles_without_witness.is_empty() {
-                // persist fresh ords of witnesses already in the store
-                let resolved_ids: BTreeSet<Txid> = statuses.keys().copied().collect();
-                let known_witness_ids = s
-                    .store
-                    .witness_ords(&resolved_ids)
-                    .map_err(StockError::Store)?;
-                for (witness_id, status) in &statuses {
-                    if known_witness_ids.contains_key(witness_id) {
-                        s.set_witness_ord(*witness_id, status.witness_ord())?;
-                    }
-                }
                 // set the known operations of the bundles left without a valid
                 // witness as invalid, together with all their descendants
                 let mut visited = bset!();
@@ -1408,6 +1433,7 @@ impl<S: RgbStore> Stock<S> {
                         s.set_ops_as_invalid(opid, &mut visited)?;
                     }
                 }
+                s.update_ops_validity(&became_invalid)?;
                 return Ok(true);
             }
 
@@ -1443,13 +1469,12 @@ impl<S: RgbStore> Stock<S> {
             // consume the consignment
             let contract_id = consignment.genesis.contract_id();
             s.consume_genesis(contract_id, consignment.genesis)?;
-            for (mut witness_bundle, (witness_id, bundle_id, _)) in
+            for (mut witness_bundle, (witness_id, bundle_id)) in
                 consignment.bundles.into_iter().zip(&consignment_bundles)
             {
-                let witness_ord = statuses
+                let witness_ord = *witnesses
                     .get(witness_id)
-                    .expect("every consignment witness is resolved above")
-                    .witness_ord();
+                    .expect("every consignment witness is resolved above");
                 // `consume_witness` adopts an incoming proof whenever the store
                 // has none, and has no way of telling a checked proof from an
                 // unchecked one: the unvetted ones are kept from reaching it
@@ -1465,27 +1490,12 @@ impl<S: RgbStore> Stock<S> {
                 )?;
             }
 
-            // the consignment was validated and all its bundles have a valid
-            // witness: revalidate any of its operations that a reorg had
-            // previously set as invalid, together with their descendants
-            let touched: BTreeSet<OpId> = consignment_bundles
-                .iter()
-                .flat_map(|(_, _, opids)| opids.iter().copied())
-                .collect();
-            if s.any_op_invalid(&touched)? {
-                let mut invalid_ops = s.all_invalid_op_ids()?;
-                let mut maybe_became_valid_opids = touched;
-                for (_, bundle_id, opids) in &consignment_bundles {
-                    for opid in opids {
-                        s.maybe_update_ops_as_valid(
-                            *opid,
-                            *bundle_id,
-                            &mut invalid_ops,
-                            &mut maybe_became_valid_opids,
-                        )?;
-                    }
-                }
-            }
+            // every bundle of the consignment now has a valid witness, and the
+            // ones known under other witnesses, or whose witness was archived,
+            // may hold operations set as invalid: those, the transitions the
+            // consignment conceals included, are valid again unless an
+            // ancestor of theirs is not
+            s.update_ops_validity(&became_invalid)?;
 
             Ok(false)
         })?;
@@ -1527,6 +1537,18 @@ impl<S: RgbStore> Stock<S> {
                 s.update_from_bundle(contract_id, &bundle, witness_id, witness_ord, bundle_id)?;
                 s.consume_bundle(bundle, bundle_id)?;
             }
+
+            // the witness may have been known already, with another ord, and
+            // its bundles under other witnesses: bring the validity of
+            // operations up to date with what has just been stored
+            let became_invalid = if witness_ord.is_valid() {
+                bset![]
+            } else {
+                s.store
+                    .bundles_of_witness(witness_id)
+                    .map_err(StockError::<S, FasciaError>::Store)?
+            };
+            s.update_ops_validity(&became_invalid)?;
             Ok(())
         })
     }
@@ -1764,8 +1786,10 @@ impl<S: RgbStore> Stock<S> {
     }
 
     /// Stores what [`Stock::resolve_witness_ord`] resolved for a witness,
-    /// updating `ord` in place and reporting whether the witness crossed
-    /// validity.
+    /// updating `ord` in place, and returns the bundles the witness anchors if
+    /// it has just become invalid: the ones [`Stock::update_ops_validity`] has
+    /// to weigh for invalidation. Nothing is returned for a witness which
+    /// became valid, as what that revalidates is asked of the store.
     ///
     /// Must run inside a store transaction already opened by the caller. It
     /// writes the witness ord and drops a refuted proof together, and a
@@ -1776,7 +1800,7 @@ impl<S: RgbStore> Stock<S> {
         id: Txid,
         ord: &mut WitnessOrd,
         update: WitnessOrdUpdate,
-    ) -> Result<WitnessOrdChange, StockError<S>> {
+    ) -> Result<BTreeSet<BundleId>, StockError<S>> {
         let WitnessOrdUpdate {
             ord: new,
             proof_refuted,
@@ -1787,39 +1811,31 @@ impl<S: RgbStore> Stock<S> {
             self.set_spv_proof(id, None)?;
         }
         if *ord == new {
-            return Ok(WitnessOrdChange::Kept);
+            return Ok(bset![]);
         }
-        let bundle_valid = match (*ord, new) {
-            (WitnessOrd::Archived, _) => Some(true),
-            (_, WitnessOrd::Archived) => Some(false),
-            _ => None,
-        };
-        // report witnesses that became valid or invalid. The bundles come from
-        // the index, not from decoding the witness record's merkle block: the
+        // the bundles of a witness which became invalid. They come from the
+        // index, not from decoding the witness record's merkle block: the
         // index lists the bundles this stock tracks, which are the only ones
         // whose operations there are to re-weigh
-        let mut change = WitnessOrdChange::Kept;
-        if let Some(valid) = bundle_valid {
-            let bundle_ids = self
-                .store
+        let became_invalid = if new.is_valid() {
+            bset![]
+        } else {
+            self.store
                 .bundles_of_witness(id)
-                .map_err(StockError::Store)?;
-            change = if valid {
-                WitnessOrdChange::BecameValid(bundle_ids)
-            } else {
-                WitnessOrdChange::BecameInvalid(bundle_ids)
-            };
-        }
+                .map_err(StockError::Store)?
+        };
         // save the changed witness ord
         self.set_witness_ord(id, new)?;
         *ord = new;
-        Ok(change)
+        Ok(became_invalid)
     }
 
     /// Re-resolves known witnesses and updates operation validity accordingly.
     ///
     /// Witnesses mined below `after_height` are skipped unless listed in
-    /// `force_witnesses`. Ignored witnesses are skipped unless forced.
+    /// `force_witnesses`. Ignored witnesses are skipped unless forced: one
+    /// stays ignored even once its transaction is mined, until it is forced
+    /// here or given another ord through [`Stock::upsert_witness`].
     pub fn update_witnesses(
         &mut self,
         resolver: impl ResolveWitness,
@@ -1871,8 +1887,7 @@ impl<S: RgbStore> Stock<S> {
         // Wrap the whole update in one transaction so a mid-way error rolls the
         // partial witness/bundle changes back instead of leaving them committed.
         self.store_transaction(move |s| {
-            let mut became_invalid_witnesses = bmap!();
-            let mut became_valid_witnesses = bmap!();
+            let mut became_invalid = bset![];
             // the ords as they stand now that this unit of work holds the write
             // lock, not as they stood before the resolver was waited on: a
             // resolution for a witness which has since been removed is dropped
@@ -1888,59 +1903,81 @@ impl<S: RgbStore> Stock<S> {
                 let Some(ord) = witnesses.get_mut(&id) else {
                     continue;
                 };
-                match s.apply_witness_ord(id, ord, update)? {
-                    WitnessOrdChange::BecameValid(bundle_ids) => {
-                        became_valid_witnesses.insert(id, bundle_ids);
-                    }
-                    WitnessOrdChange::BecameInvalid(bundle_ids) => {
-                        became_invalid_witnesses.insert(id, bundle_ids);
-                    }
-                    WitnessOrdChange::Kept => {}
+                // set as ignored while the resolver was being waited on: left
+                // alone, as it would have been had it been so from the start
+                if *ord == WitnessOrd::Ignored && !forced.contains(&id) {
+                    continue;
                 }
+                became_invalid.extend(s.apply_witness_ord(id, ord, update)?);
             }
 
-            // 3. set invalidity of operations
-            let mut visited = bset!();
-            for bundle_ids in became_invalid_witnesses.values() {
-                for bundle_id in bundle_ids {
-                    // set the bundle operations as invalid only if there are no valid witnesses
-                    // associated to the bundle
-                    if !s.bundle_has_valid_witness(*bundle_id)? {
-                        // set all the bundle operations and their descendants as invalid
-                        for opid in s.ops_in_bundle(*bundle_id)? {
-                            s.set_ops_as_invalid(opid, &mut visited)?;
-                        }
-                    }
-                }
-            }
-
-            // 4. set validity of operations
-            let mut maybe_became_valid_opids = bset!();
-            // get all operations that became invalid and ones that were already invalid
-            let mut invalid_ops_pre = s.all_invalid_op_ids()?;
-            for bundle_ids in became_valid_witnesses.values() {
-                for bundle_id in bundle_ids {
-                    // store operations that may become valid (to be sure their ancestors are
-                    // checked)
-                    maybe_became_valid_opids.extend(s.ops_in_bundle(*bundle_id)?);
-                }
-            }
-            for bundle_ids in became_valid_witnesses.values() {
-                for bundle_id in bundle_ids {
-                    // check if the bundle operations and their descendants are now valid
-                    for opid in s.ops_in_bundle(*bundle_id)? {
-                        s.maybe_update_ops_as_valid(
-                            opid,
-                            *bundle_id,
-                            &mut invalid_ops_pre,
-                            &mut maybe_became_valid_opids,
-                        )?;
-                    }
-                }
-            }
-            Ok(())
+            // 3. set the validity of the operations concerned
+            s.update_ops_validity(&became_invalid)
         })?;
         Ok(UpdateRes { succeeded, failed })
+    }
+
+    /// Brings the validity of operations up to date with the witnesses as the
+    /// store now holds them, descendants included.
+    ///
+    /// `became_invalid` lists the bundles anchored by a witness which has just
+    /// become invalid: their operations are set as invalid, unless another
+    /// witness of the bundle is valid. What may be valid again is not passed
+    /// in but asked of the store, so that it holds however a bundle came by
+    /// its valid witness - an ord going back from archived, a bundle consumed
+    /// under a witness it was not known under before, or an ord which an
+    /// earlier unit of work stored without revalidating anything.
+    ///
+    /// The two halves differ in scope on purpose. Nothing but its witnesses,
+    /// or those of what it spends from, ever marks an operation as invalid:
+    /// one marked so with a valid witness and no invalid operation spent from
+    /// is wrong wherever in the store it is, and setting it right needs no
+    /// knowing what changed. Invalidating, on the other hand, is only due
+    /// where a witness has just stopped being valid.
+    ///
+    /// Must run inside a store transaction already opened by the caller, once
+    /// every witness ord and bundle of the unit of work is stored.
+    fn update_ops_validity(
+        &mut self,
+        became_invalid: &BTreeSet<BundleId>,
+    ) -> Result<(), StockError<S>> {
+        // set invalidity of operations
+        let mut visited = bset!();
+        for bundle_id in became_invalid {
+            // set the bundle operations as invalid only if there are no valid witnesses
+            // associated to the bundle
+            if !self.bundle_has_valid_witness(*bundle_id)? {
+                // set all the bundle operations and their descendants as invalid
+                for opid in self.ops_in_bundle(*bundle_id)? {
+                    self.set_ops_as_invalid(opid, &mut visited)?;
+                }
+            }
+        }
+
+        // set validity of operations, starting from the invalid ones which
+        // nothing keeps invalid any longer. Valid operations are never walked:
+        // a contract consumed for the first time would otherwise have its
+        // whole history walked, recursing as deep as that history goes
+        let maybe_became_valid = self.store.revalidatable_ops().map_err(StockError::Store)?;
+        if maybe_became_valid.is_empty() {
+            return Ok(());
+        }
+        // get all operations that became invalid and ones that were already invalid
+        let mut invalid_ops_pre = self.all_invalid_op_ids()?;
+        // store operations that may become valid (to be sure their ancestors are
+        // checked)
+        let mut maybe_became_valid_opids: BTreeSet<OpId> =
+            maybe_became_valid.keys().copied().collect();
+        // check if those operations and their descendants are now valid
+        for (opid, bundle_id) in maybe_became_valid {
+            self.maybe_update_ops_as_valid(
+                opid,
+                bundle_id,
+                &mut invalid_ops_pre,
+                &mut maybe_became_valid_opids,
+            )?;
+        }
+        Ok(())
     }
 
     /// Attach an SPV proof to an already-known witness TX.
@@ -2003,13 +2040,26 @@ impl<S: RgbStore> Stock<S> {
             .map_err(StockError::Store)
     }
 
-    /// Sets the ord of a known witness.
+    /// Sets the ord of a witness.
+    ///
+    /// The validity of the operations of the bundles it anchors is brought up
+    /// to date with it, as [`Stock::update_witnesses`] would.
     pub fn upsert_witness(
         &mut self,
         witness_id: Txid,
         witness_ord: WitnessOrd,
     ) -> Result<(), StockError<S>> {
-        self.store_transaction(move |s| s.set_witness_ord(witness_id, witness_ord))
+        self.store_transaction(move |s| {
+            s.set_witness_ord(witness_id, witness_ord)?;
+            let became_invalid = if witness_ord.is_valid() {
+                bset![]
+            } else {
+                s.store
+                    .bundles_of_witness(witness_id)
+                    .map_err(StockError::Store)?
+            };
+            s.update_ops_validity(&became_invalid)
+        })
     }
 
     fn _check_bundle_history(
@@ -2368,10 +2418,6 @@ impl<S: RgbStore> Stock<S> {
 
     fn all_invalid_op_ids(&self) -> Result<BTreeSet<OpId>, StockError<S>> {
         self.store.all_invalid_ops().map_err(StockError::Store)
-    }
-
-    fn any_op_invalid(&self, opids: &BTreeSet<OpId>) -> Result<bool, StockError<S>> {
-        self.store.any_op_invalid(opids).map_err(StockError::Store)
     }
 
     fn read_contract_state(
@@ -3864,6 +3910,470 @@ mod test {
         assert_eq!(res.succeeded, 1);
         assert_eq!(stock.store.witness_ord(witness_id).unwrap(), Some(WitnessOrd::Tentative));
         assert!(stock.all_invalid_op_ids().unwrap().is_empty());
+    }
+
+    #[test]
+    fn upsert_witness_tracks_operation_validity() {
+        let mut stock = SqliteStock::in_memory().unwrap();
+        let contract_id = seed_consign_contract(&mut stock);
+
+        let witness_nonce = 0xAA;
+        let witness_id = txid(witness_nonce);
+        let bundle = seal_bundle(contract_id, &[GraphSeal::new_random_vout(1u32)], 0);
+        let opids = bundle.known_transitions_opids();
+        seed_witness_bundle(&mut stock, contract_id, witness_nonce, bundle);
+
+        // archiving the witness invalidates the operations it witnesses
+        stock
+            .upsert_witness(witness_id, WitnessOrd::Archived)
+            .unwrap();
+        assert_eq!(stock.all_invalid_op_ids().unwrap(), opids);
+
+        // and restoring it revalidates them, so that a later update of the
+        // witnesses, finding the ord unchanged, has nothing left to do
+        stock
+            .upsert_witness(witness_id, WitnessOrd::Tentative)
+            .unwrap();
+        assert_eq!(stock.store.witness_ord(witness_id).unwrap(), Some(WitnessOrd::Tentative));
+        assert!(stock.all_invalid_op_ids().unwrap().is_empty());
+    }
+
+    /// An operation invalid on account of the one it spends from, its own
+    /// bundle validly witnessed all along, is not where revalidation starts:
+    /// it is reached from its parent, once the witness of that is valid again.
+    /// One whose own witness is archived is reached too, and stays invalid.
+    #[test]
+    fn restored_witness_revalidates_descendants_in_other_bundles() {
+        let mut stock = SqliteStock::in_memory().unwrap();
+        let contract_id = seed_consign_contract(&mut stock);
+        let ty = AssignmentType::strict_dumb();
+
+        let (parent_nonce, child_nonce, archived_nonce) = (0xAA, 0xBB, 0xCC);
+        let parent = seal_bundle(contract_id, &[GraphSeal::new_random_vout(1u32)], 0);
+        let parent_id = parent.bundle_id();
+        let parent_opid = parent.known_transitions[0].opid;
+        // two bundles, each of a single transition spending from the parent
+        let spending = |nonce: u64| {
+            let mut transition = Transition::strict_dumb();
+            transition.inputs = Inputs::from(NonEmptyOrdSet::with(Opout::new(parent_opid, ty, 0)));
+            transition.nonce = nonce;
+            let opid = transition.id();
+            let bundle = TransitionBundle {
+                input_map: NonEmptyOrdMap::from_checked(
+                    transition.inputs.iter().map(|i| (*i, opid)).collect(),
+                ),
+                known_transitions: NonEmptyVec::with(KnownTransition::new(opid, transition)),
+            };
+            (opid, bundle)
+        };
+        let (child_opid, child) = spending(1);
+        let (archived_opid, archived) = spending(2);
+        seed_witness_bundle(&mut stock, contract_id, parent_nonce, parent);
+        seed_witness_bundle(&mut stock, contract_id, child_nonce, child);
+        seed_witness_bundle(&mut stock, contract_id, archived_nonce, archived);
+        stock
+            .upsert_witness(txid(archived_nonce), WitnessOrd::Archived)
+            .unwrap();
+        assert_eq!(stock.all_invalid_op_ids().unwrap(), bset![archived_opid]);
+
+        // the witness of the parent is archived: its descendants are invalid
+        // with it, and none of the three is anything to revalidate
+        stock
+            .upsert_witness(txid(parent_nonce), WitnessOrd::Archived)
+            .unwrap();
+        assert_eq!(stock.all_invalid_op_ids().unwrap(), bset![
+            parent_opid,
+            child_opid,
+            archived_opid
+        ]);
+        assert!(stock.store.revalidatable_ops().unwrap().is_empty());
+
+        // back with a valid ord - stored on its own first, to see where
+        // revalidation starts from - the parent alone is listed, and both
+        // children are reached from it: the one validly witnessed is valid
+        // again
+        stock
+            .store
+            .put_witness_ord(txid(parent_nonce), WitnessOrd::Tentative)
+            .unwrap();
+        assert_eq!(stock.store.revalidatable_ops().unwrap(), bmap! { parent_opid => parent_id });
+        stock
+            .upsert_witness(txid(parent_nonce), WitnessOrd::Tentative)
+            .unwrap();
+        assert_eq!(stock.all_invalid_op_ids().unwrap(), bset![archived_opid]);
+    }
+
+    /// Consuming a fascia stores the ord its witness is given, and the
+    /// operations of the bundles it carries follow it: one whose witness was
+    /// known as archived is valid again, without waiting for an update of the
+    /// witnesses which, finding the ord unchanged, would not weigh it.
+    #[test]
+    fn consume_fascia_tracks_operation_validity() {
+        struct FixedOrd(WitnessOrd);
+        impl WitnessOrdProvider for FixedOrd {
+            fn witness_ord(&self, _: Txid) -> Result<WitnessOrd, WitnessResolverError> {
+                Ok(self.0)
+            }
+        }
+
+        let mut stock = SqliteStock::in_memory().unwrap();
+        let contract_id = seed_consign_contract(&mut stock);
+
+        let witness_nonce = 0xAA;
+        let bundle = seal_bundle(contract_id, &[GraphSeal::new_random_vout(1u32)], 0);
+        let bundle_id = bundle.bundle_id();
+        let opids = bundle.known_transitions_opids();
+        let fascia = || {
+            Fascia::new(
+                seal_witness(contract_id, bundle_id, witness_nonce),
+                NonEmptyOrdMap::with_key_value(contract_id, bundle.clone()),
+            )
+        };
+
+        stock
+            .consume_fascia(fascia(), FixedOrd(WitnessOrd::Tentative))
+            .unwrap();
+        assert!(stock.all_invalid_op_ids().unwrap().is_empty());
+
+        // consumed again with its witness archived: its operations are invalid
+        stock
+            .consume_fascia(fascia(), FixedOrd(WitnessOrd::Archived))
+            .unwrap();
+        assert_eq!(stock.all_invalid_op_ids().unwrap(), opids);
+
+        // and once more with the witness back
+        stock
+            .consume_fascia(fascia(), FixedOrd(WitnessOrd::Tentative))
+            .unwrap();
+        assert!(stock.all_invalid_op_ids().unwrap().is_empty());
+    }
+
+    /// A transfer of `contract_id` carrying `bundle` alone, anchored to the
+    /// transaction identified by `nonce`
+    fn single_bundle_transfer(
+        stock: &SqliteStock,
+        contract_id: ContractId,
+        nonce: u8,
+        bundle: TransitionBundle,
+    ) -> ValidTransfer {
+        let anchor = Anchor::new(
+            mpc_merkle_block(contract_id, bundle.bundle_id())
+                .to_merkle_proof(contract_id.into())
+                .unwrap(),
+            DbcProof::strict_dumb(),
+        );
+        ValidTransfer::from_parts(
+            Consignment::<true> {
+                version: ConsignmentVer::V1,
+                transfer: true,
+                genesis: stock.genesis(contract_id).unwrap(),
+                bundles: Confined::from_checked(vec![WitnessBundle::with(
+                    tx(nonce),
+                    anchor,
+                    bundle,
+                )]),
+            },
+            rgb::validation::Status::default(),
+        )
+    }
+
+    /// Accepting a transfer stores the fresh ord of its witness, and the
+    /// operations of every bundle that witness anchors follow it - not just
+    /// those of the bundle the transfer carries. A later update of the
+    /// witnesses finds the ord unchanged and would not weigh them again.
+    #[test]
+    fn accepted_witness_ord_reaches_every_bundle_it_anchors() {
+        let mut stock = SqliteStock::in_memory().unwrap();
+        let contract_id = seed_consign_contract(&mut stock);
+        // a second contract, for the same witness to anchor a bundle of
+        let mut genesis = Genesis::strict_dumb();
+        genesis.schema_id = Schema::strict_dumb().schema_id();
+        genesis.timestamp = 1;
+        let other_contract_id = genesis.contract_id();
+        stock.store.put_genesis(&genesis).unwrap();
+
+        let witness_nonce = 0xAA;
+        let witness_id = txid(witness_nonce);
+        let carried = seal_bundle(contract_id, &[GraphSeal::new_random_vout(1u32)], 0);
+        let other = seal_bundle(other_contract_id, &[GraphSeal::new_random_vout(2u32)], 0);
+        let other_id = other.bundle_id();
+        let carried_opids = carried.known_transitions_opids();
+        let other_opids = other.known_transitions_opids();
+        let transfer = |stock: &SqliteStock| {
+            single_bundle_transfer(stock, contract_id, witness_nonce, carried.clone())
+        };
+
+        // the transfer carries one of the two bundles, the other is only known
+        // to the stock
+        let valid = FixedResolver(WitnessOrd::Tentative);
+        stock.accept_transfer(transfer(&stock), valid).unwrap();
+        stock.consume_bundle(other.clone(), other_id).unwrap();
+        stock
+            .index_bundle(other_contract_id, &other, witness_id, other_id)
+            .unwrap();
+        assert!(stock.all_invalid_op_ids().unwrap().is_empty());
+
+        // accepted again once a reorg has archived the witness, the transfer is
+        // refused: the operations of both bundles are invalid
+        assert!(matches!(
+            stock.accept_transfer(transfer(&stock), FixedResolver(WitnessOrd::Archived)),
+            Err(StockError::AbsentValidWitness)
+        ));
+        assert_eq!(stock.store.witness_ord(witness_id).unwrap(), Some(WitnessOrd::Archived));
+        assert_eq!(
+            stock.all_invalid_op_ids().unwrap(),
+            carried_opids.iter().chain(&other_opids).copied().collect()
+        );
+
+        // and once more with the witness back: so are they all
+        let valid = FixedResolver(WitnessOrd::Tentative);
+        stock.accept_transfer(transfer(&stock), valid).unwrap();
+        assert_eq!(stock.store.witness_ord(witness_id).unwrap(), Some(WitnessOrd::Tentative));
+        assert!(stock.all_invalid_op_ids().unwrap().is_empty());
+    }
+
+    /// A witness the stock holds as ignored is nothing a consignment decides
+    /// about: accepting a transfer anchored to it leaves its ord as it is,
+    /// whatever the witness resolves to, and with it the operations of every
+    /// bundle it anchors - those of other contracts included, which a
+    /// counterparty could otherwise have invalidated by sending a transfer.
+    #[test]
+    fn accepted_transfer_leaves_an_ignored_witness_alone() {
+        let mut stock = SqliteStock::in_memory().unwrap();
+        let contract_id = seed_consign_contract(&mut stock);
+        // a second contract, for the same witness to anchor a bundle of
+        let mut genesis = Genesis::strict_dumb();
+        genesis.schema_id = Schema::strict_dumb().schema_id();
+        genesis.timestamp = 1;
+        let other_contract_id = genesis.contract_id();
+        stock.store.put_genesis(&genesis).unwrap();
+
+        let witness_nonce = 0xAA;
+        let witness_id = txid(witness_nonce);
+        let carried = seal_bundle(contract_id, &[GraphSeal::new_random_vout(1u32)], 0);
+        let other = seal_bundle(other_contract_id, &[GraphSeal::new_random_vout(2u32)], 0);
+        let other_id = other.bundle_id();
+        seed_witness_bundle(&mut stock, contract_id, witness_nonce, carried.clone());
+        stock.consume_bundle(other.clone(), other_id).unwrap();
+        stock
+            .index_bundle(other_contract_id, &other, witness_id, other_id)
+            .unwrap();
+        stock
+            .upsert_witness(witness_id, WitnessOrd::Ignored)
+            .unwrap();
+
+        for resolved in [WitnessOrd::Archived, WitnessOrd::Tentative] {
+            let transfer =
+                single_bundle_transfer(&stock, contract_id, witness_nonce, carried.clone());
+            stock
+                .accept_transfer(transfer, FixedResolver(resolved))
+                .unwrap();
+            assert_eq!(
+                stock.store.witness_ord(witness_id).unwrap(),
+                Some(WitnessOrd::Ignored),
+                "resolved as {resolved:?}"
+            );
+            assert!(stock.all_invalid_op_ids().unwrap().is_empty(), "resolved as {resolved:?}");
+        }
+    }
+
+    /// A witness set as ignored while an update of the witnesses is waiting on
+    /// its resolver is left alone, as one ignored from the start is - unless
+    /// the update was told to force it.
+    #[test]
+    fn update_witnesses_leaves_alone_a_witness_ignored_meanwhile() {
+        /// Sets the witness it is asked about as ignored, through a connection
+        /// of its own, before answering that it is archived.
+        struct IgnoringResolver(std::cell::RefCell<SqliteStock>);
+        impl ResolveWitness for IgnoringResolver {
+            fn resolve_witness(&self, id: Txid) -> Result<WitnessStatus, WitnessResolverError> {
+                self.0
+                    .borrow_mut()
+                    .upsert_witness(id, WitnessOrd::Ignored)
+                    .unwrap();
+                Ok(WitnessStatus::Resolved(tx(0xAA), WitnessOrd::Archived))
+            }
+            fn check_chain_net(&self, _: ChainNet) -> Result<(), WitnessResolverError> { Ok(()) }
+        }
+
+        let path = std::env::temp_dir().join(format!("rgb-ignored-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut stock = SqliteStock::open(&path).unwrap();
+        let contract_id = seed_consign_contract(&mut stock);
+
+        let witness_nonce = 0xAA;
+        let witness_id = txid(witness_nonce);
+        let bundle = seal_bundle(contract_id, &[GraphSeal::new_random_vout(1u32)], 0);
+        let opids = bundle.known_transitions_opids();
+        seed_witness_bundle(&mut stock, contract_id, witness_nonce, bundle);
+        let resolver =
+            || IgnoringResolver(std::cell::RefCell::new(SqliteStock::open(&path).unwrap()));
+
+        // tentative when picked for the update, ignored once resolved
+        stock.update_witnesses(resolver(), 0, vec![]).unwrap();
+        assert_eq!(stock.store.witness_ord(witness_id).unwrap(), Some(WitnessOrd::Ignored));
+        assert!(stock.all_invalid_op_ids().unwrap().is_empty());
+
+        // forced, it takes the ord it resolves to
+        stock
+            .update_witnesses(resolver(), 0, vec![witness_id])
+            .unwrap();
+        assert_eq!(stock.store.witness_ord(witness_id).unwrap(), Some(WitnessOrd::Archived));
+        assert_eq!(stock.all_invalid_op_ids().unwrap(), opids);
+
+        drop(stock);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A bundle known under an archived witness, its operations invalid, is
+    /// valid again once a transfer brings it under a valid one - a witness the
+    /// stock already knew as valid included, whose ord the transfer does not
+    /// change. That goes for the whole bundle as the stock knows it, the
+    /// transitions the transfer conceals included.
+    #[test]
+    fn bundle_accepted_under_another_witness_is_revalidated() {
+        for witness_known in [false, true] {
+            let mut stock = SqliteStock::in_memory().unwrap();
+            let contract_id = seed_consign_contract(&mut stock);
+
+            let (archived_nonce, valid_nonce) = (0xBB, 0xAA);
+            // a bundle of two transitions, both of them known to the stock,
+            // of which the transfer reveals only the first
+            let revealed = seal_bundle(contract_id, &[GraphSeal::new_random_vout(1u32)], 0);
+            let concealed = seal_bundle(contract_id, &[GraphSeal::new_random_vout(2u32)], 1);
+            let mut bundle = revealed.clone();
+            bundle.input_map.extend(concealed.input_map).unwrap();
+            bundle
+                .known_transitions
+                .extend(concealed.known_transitions)
+                .unwrap();
+            let bundle_id = bundle.bundle_id();
+            let opids = bundle.known_transitions_opids();
+            assert_eq!(opids.len(), 2);
+            let mut carried = bundle.clone();
+            carried.known_transitions = revealed.known_transitions;
+            assert_eq!(carried.bundle_id(), bundle_id);
+            seed_witness_bundle(&mut stock, contract_id, archived_nonce, bundle);
+            stock
+                .upsert_witness(txid(archived_nonce), WitnessOrd::Archived)
+                .unwrap();
+            assert_eq!(stock.all_invalid_op_ids().unwrap(), opids);
+
+            if witness_known {
+                stock
+                    .consume_witness(&seal_witness(contract_id, bundle_id, valid_nonce))
+                    .unwrap();
+                stock
+                    .upsert_witness(txid(valid_nonce), WitnessOrd::Tentative)
+                    .unwrap();
+                assert_eq!(stock.all_invalid_op_ids().unwrap(), opids);
+            }
+
+            let transfer = single_bundle_transfer(&stock, contract_id, valid_nonce, carried);
+            stock
+                .accept_transfer(transfer, FixedResolver(WitnessOrd::Tentative))
+                .unwrap();
+            assert_eq!(
+                stock.store.witness_ord(txid(archived_nonce)).unwrap(),
+                Some(WitnessOrd::Archived)
+            );
+            assert!(
+                stock.all_invalid_op_ids().unwrap().is_empty(),
+                "witness known beforehand: {witness_known}"
+            );
+        }
+    }
+
+    /// Whether an operation may be valid again is asked of the store, not of
+    /// the ords an update changes: operations left invalid under a witness
+    /// whose ord was stored as valid without revalidating them are valid again
+    /// at the next update, which finds that ord unchanged.
+    #[test]
+    fn update_witnesses_revalidates_under_an_unchanged_ord() {
+        let mut stock = SqliteStock::in_memory().unwrap();
+        let contract_id = seed_consign_contract(&mut stock);
+
+        let witness_nonce = 0xAA;
+        let bundle = seal_bundle(contract_id, &[GraphSeal::new_random_vout(1u32)], 0);
+        let opids = bundle.known_transitions_opids();
+        seed_witness_bundle(&mut stock, contract_id, witness_nonce, bundle);
+        for opid in &opids {
+            stock.update_op(*opid, false).unwrap();
+        }
+
+        let res = stock
+            .update_witnesses(FixedResolver(WitnessOrd::Tentative), 0, vec![])
+            .unwrap();
+        assert_eq!(res.succeeded, 1);
+        assert!(stock.all_invalid_op_ids().unwrap().is_empty());
+    }
+
+    /// Revalidating an operation walks none of its valid ancestors.
+    ///
+    /// The revalidation walk recurses as deep as the history it is given, so
+    /// walking this one overflows the stack of the thread it runs on: a valid
+    /// history walked for no reason - that of a contract consumed for the
+    /// first time, say, whose every witness is new and valid - shows up here
+    /// as the test process aborting.
+    #[test]
+    fn revalidation_leaves_valid_history_alone() {
+        const HISTORY: u64 = 2000;
+        const STACK_SIZE: usize = 512 * 1024;
+
+        let consumer = std::thread::Builder::new()
+            .stack_size(STACK_SIZE)
+            .spawn(|| {
+                let mut stock = SqliteStock::in_memory().unwrap();
+                let contract_id = seed_consign_contract(&mut stock);
+                let witness_id = seed_witness(&mut stock.store);
+                let ty = AssignmentType::strict_dumb();
+
+                // a chain of transitions, each in a bundle of its own and
+                // spending the one before it. One witness anchors them all:
+                // the walk goes by bundle, whichever witness anchors each
+                let mut tip: Option<(OpId, TransitionBundle)> = None;
+                for nonce in 0..HISTORY {
+                    let mut transition = Transition::strict_dumb();
+                    if let Some((parent, _)) = tip {
+                        transition.inputs =
+                            Inputs::from(NonEmptyOrdSet::with(Opout::new(parent, ty, 0)));
+                    }
+                    transition.nonce = nonce;
+                    let opid = transition.id();
+                    let bundle = TransitionBundle {
+                        input_map: NonEmptyOrdMap::from_checked(
+                            transition.inputs.iter().map(|i| (*i, opid)).collect(),
+                        ),
+                        known_transitions: NonEmptyVec::with(KnownTransition::new(
+                            opid, transition,
+                        )),
+                    };
+                    let bundle_id = bundle.bundle_id();
+                    stock.consume_bundle(bundle.clone(), bundle_id).unwrap();
+                    stock
+                        .index_bundle(contract_id, &bundle, witness_id, bundle_id)
+                        .unwrap();
+                    tip = Some((opid, bundle));
+                }
+
+                // the last one is also known under a witness which gets
+                // archived while the one anchoring the chain has no ord yet
+                let (tip_opid, tip_bundle) = tip.unwrap();
+                let archived_nonce = 0xBB;
+                seed_witness_bundle(&mut stock, contract_id, archived_nonce, tip_bundle);
+                stock
+                    .upsert_witness(txid(archived_nonce), WitnessOrd::Archived)
+                    .unwrap();
+                assert_eq!(stock.all_invalid_op_ids().unwrap(), bset![tip_opid]);
+
+                // the witness of the chain is given a valid ord
+                stock
+                    .upsert_witness(witness_id, WitnessOrd::Tentative)
+                    .unwrap();
+                assert!(stock.all_invalid_op_ids().unwrap().is_empty());
+            })
+            .unwrap();
+        consumer.join().unwrap();
     }
 
     /// Test locating requested outputs in a consignment composed by stock.consign_operations

@@ -506,8 +506,25 @@ pub trait RgbStore: std::fmt::Debug {
     /// everything the stock has ever seen. The revalidation walk uses it as a
     /// working set, testing and removing arbitrary members as it goes.
     fn all_invalid_ops(&self) -> Result<BTreeSet<OpId>, Self::Error>;
-    /// Whether any of `opids` is currently marked invalid.
-    fn any_op_invalid(&self, opids: &BTreeSet<OpId>) -> Result<bool, Self::Error>;
+    /// The operations marked invalid which nothing keeps invalid any longer,
+    /// each with its bundle: the bundle is anchored by at least one valid
+    /// witness, and none of the operations spent from is itself marked
+    /// invalid.
+    ///
+    /// These are where revalidation starts. Their invalid descendants are
+    /// reached from them once they are valid again, while an operation left
+    /// out cannot be valid before something else changes - so damage which is
+    /// there to stay costs nothing to ask about again. Being read off the
+    /// store as it stands, the answer does not depend on how a bundle came by
+    /// its valid witness: an ord which changed, or a witness the bundle was
+    /// not known under before.
+    ///
+    /// Provided: by default it is put together from the lookups a store has
+    /// anyway, a handful of them per invalid operation. A store able to answer
+    /// in one go may override it, as long as it answers the same.
+    fn revalidatable_ops(&self) -> Result<BTreeMap<OpId, BundleId>, Self::Error> {
+        revalidatable_ops_by_lookup(self)
+    }
     /// Records whether an operation is currently valid, adding it to or
     /// removing it from the set [`Self::all_invalid_ops`] returns.
     fn set_op_validity(&mut self, opid: OpId, valid: bool) -> Result<(), Self::Error>;
@@ -618,4 +635,37 @@ pub trait RgbStore: std::fmt::Debug {
         secret_seal: SecretSeal,
         opout: Opout,
     ) -> Result<(), Self::Error>;
+}
+
+/// What [`RgbStore::revalidatable_ops`] answers unless a store overrides it,
+/// and what an override has to agree with.
+pub(super) fn revalidatable_ops_by_lookup<S: RgbStore + ?Sized>(
+    store: &S,
+) -> Result<BTreeMap<OpId, BundleId>, S::Error> {
+    let invalid = store.all_invalid_ops()?;
+    let mut revalidatable = BTreeMap::new();
+    for opid in &invalid {
+        // an operation no bundle is indexed for has no witness to be valid
+        let Some(bundle_id) = store.bundle_of_op(*opid)? else {
+            continue;
+        };
+        // an invalid operation spent from keeps this one invalid
+        if store
+            .input_opouts_for_op(*opid)?
+            .iter()
+            .any(|opout| invalid.contains(&opout.op))
+        {
+            continue;
+        }
+        // a witness with no ord stored is not a valid one
+        let witness_ids = store.bundle_witnesses(bundle_id)?;
+        if store
+            .witness_ords(&witness_ids)?
+            .values()
+            .any(|ord| ord.is_valid())
+        {
+            revalidatable.insert(*opid, bundle_id);
+        }
+    }
+    Ok(revalidatable)
 }
