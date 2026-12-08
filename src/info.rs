@@ -21,7 +21,7 @@
 
 use std::fmt::{self, Debug, Display, Formatter};
 
-use chrono::{DateTime, TimeZone, Utc};
+use jiff::Timestamp;
 use rgb::{ChainNet, ContractId, Genesis, Identity, Operation, Schema, SchemaId};
 use strict_encoding::TypeName;
 
@@ -63,7 +63,7 @@ pub struct ContractInfo {
     pub id: ContractId,
     pub schema_id: SchemaId,
     pub issuer: Identity,
-    pub issued_at: DateTime<Utc>,
+    pub issued_at: Timestamp,
     pub chain_net: ChainNet,
 }
 
@@ -73,10 +73,8 @@ impl ContractInfo {
             id: genesis.contract_id(),
             schema_id: genesis.schema_id,
             issuer: genesis.issuer.clone(),
-            issued_at: Utc
-                .timestamp_opt(genesis.timestamp, 0)
-                .single()
-                .unwrap_or_else(Utc::now),
+            issued_at: Timestamp::from_second(genesis.timestamp)
+                .unwrap_or_else(|_| Timestamp::now()),
             chain_net: genesis.chain_net,
         }
     }
@@ -86,7 +84,7 @@ impl Display for ContractInfo {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.id)?;
         write!(f, "\t{}", self.chain_net)?;
-        write!(f, "\t{}", self.issued_at.format("%Y-%m-%d"))?;
+        write!(f, "\t{}", self.issued_at.strftime("%Y-%m-%d"))?;
         writeln!(f, "\t{: <80}", self.schema_id.to_string())?;
         writeln!(f, "  Developer: {}", self.issuer)
     }

@@ -67,7 +67,9 @@ rgb-strict-types = { workspace = true }
 rgb-consensus = { workspace = true }
 rgb-invoicing = { version = "=0.11.2-rc.2", path = "invoice" }
 rgb-aluvm = "=0.11.2-rc.2"
-chrono = "0.4.45"
+jiff = { version = "1.1.0", default-features = false, features = [
+    "std",
+] }
 serde_crate = { workspace = true, optional = true }
 serde_json = { version = "1", optional = true }
 rusqlite = { version = "0.40.2", features = ["bundled"], optional = true }
@@ -105,7 +107,7 @@ mempool_blocking = [
 serde = [
     "serde_crate",
     "serde_json",
-    "chrono/serde",
+    "jiff/serde",
     "rgb-strict-encoding/serde",
     "rgb-strict-types/serde",
     "rgb-consensus/serde",
@@ -120,6 +122,9 @@ wasm-bindgen = "0.2"
 rand = { version = "0.9.1", optional = true }
 getrandom = { version = "0.3", features = [
     "wasm_js",
+] }
+jiff = { version = "1.1.0", default-features = false, features = [
+    "js",
 ] }
 
 [dev-dependencies]

@@ -25,8 +25,8 @@ use std::collections::BTreeMap;
 
 use amplify::confinement::{Confined, NonEmptyOrdSet, TinyOrdMap, U16};
 use amplify::{confinement, Wrapper};
-use chrono::Utc;
 use invoice::Amount;
+use jiff::Timestamp;
 use rgb::assignments::AssignVec;
 use rgb::validation::{SchemaRules, ValidationConfig, ValidationError};
 use rgb::{
@@ -218,7 +218,7 @@ impl ContractBuilder {
     }
 
     pub fn issue_contract(self) -> Result<ValidConsignment<false>, BuilderError> {
-        self.issue_contract_raw(Utc::now().timestamp())
+        self.issue_contract_raw(Timestamp::now().as_second())
     }
 
     pub fn issue_contract_raw(
