@@ -43,6 +43,7 @@ use strict_types::StrictVal;
 
 use super::{
     MediaType, ProofOfReserves, LIB_NAME_RGB_BRIDGE, LIB_NAME_RGB_BURN, LIB_NAME_RGB_CONTRACT,
+    LIB_NAME_RGB_UNICODE_TICKER,
 };
 
 #[derive(Clone, Eq, PartialEq, Hash, Debug)]
@@ -646,7 +647,7 @@ impl RejectListUrl {
 #[derive(Wrapper, Copy, Clone, Ord, PartialOrd, Eq, PartialEq, Hash, Debug, Default, From)]
 #[wrapper(Deref, Display)]
 #[derive(StrictType, StrictDumb, StrictEncode, StrictDecode)]
-#[strict_type(lib = LIB_NAME_RGB_BRIDGE)]
+#[strict_type(lib = LIB_NAME_RGB_UNICODE_TICKER)]
 pub struct TickerChar(char);
 
 /// Error parsing a [`UnicodeTicker`].
@@ -656,25 +657,25 @@ pub enum UnicodeTickerError {
     /// ticker must contain at least one character.
     Empty,
 
-    /// ticker has {0} characters, while at most 8 are allowed.
+    /// ticker has {0} characters, while at most 16 are allowed.
     TooLong(usize),
 }
 
-/// Asset ticker of a BFA contract.
+/// Asset ticker allowing any Unicode characters.
 ///
-/// Unlike [`Ticker`], it may hold any Unicode characters. It is a list of 1 to 8 characters,
-/// rather than a string, so that consensus validation bounds the number of characters and not
-/// the number of UTF-8 bytes.
+/// Unlike [`Ticker`], it is not restricted to ASCII alphanumerics. It is a list of 1 to 16
+/// characters, rather than a string, so that consensus validation bounds the number of characters
+/// and not the number of UTF-8 bytes.
 #[derive(Wrapper, Clone, Ord, PartialOrd, Eq, PartialEq, Hash, From)]
 #[wrapper(Deref)]
 #[derive(StrictType, StrictEncode, StrictDecode)]
-#[strict_type(lib = LIB_NAME_RGB_BRIDGE)]
+#[strict_type(lib = LIB_NAME_RGB_UNICODE_TICKER)]
 #[cfg_attr(
     feature = "serde",
     derive(Serialize, Deserialize),
     serde(crate = "serde_crate", into = "String", try_from = "String")
 )]
-pub struct UnicodeTicker(Confined<Vec<TickerChar>, 1, 8>);
+pub struct UnicodeTicker(Confined<Vec<TickerChar>, 1, 16>);
 impl StrictSerialize for UnicodeTicker {}
 impl StrictDeserialize for UnicodeTicker {}
 

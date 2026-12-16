@@ -35,6 +35,7 @@ use super::{
     AssetSpec, AttachmentType, BlockNumber, BridgeLocation, BurnMeta, BurnReason, ContractSpec,
     ContractTerms, EmbeddedMedia, Error, IssueMeta, MediaType, RejectListLocation, RejectListUrl,
     TokenData, UnicodeTicker, LIB_NAME_RGB_BRIDGE, LIB_NAME_RGB_BURN, LIB_NAME_RGB_CONTRACT,
+    LIB_NAME_RGB_UNICODE_TICKER,
 };
 use crate::containers::{Contract, Transfer};
 use crate::stl::ProofOfReserves;
@@ -45,9 +46,13 @@ use crate::LIB_NAME_RGB_OPS;
 pub const LIB_ID_RGB_CONTRACT: &str =
     "stl:BVTW_R~C-ynXP70a-OlhwXa8-SbXktmr-u912vW1-ztIyxhk#mayor-ballet-flood";
 
+/// Strict types id for the library carrying the [`UnicodeTicker`].
+pub const LIB_ID_RGB_UNICODE_TICKER: &str =
+    "stl:GWV~FYi1-9xb8koj-TPnA3zm-x4MV4Ry-2~Ne8HU-ffOWViw#stretch-lima-member";
+
 /// Strict types id for the library carrying the BFA bridge types.
 pub const LIB_ID_RGB_BRIDGE: &str =
-    "stl:sPfYYY5Q-tyYW28b-fWbQ_Wg-_rHdRre-DG15kFV-Kqwete4#owner-oscar-bruno";
+    "stl:CkWw9P6D-MKXvLbm-xSRhB1r-Zoeo53B-wG1wqLs-p19n3dI#freddie-picture-turtle";
 
 /// Strict types id for the library carrying the burn types.
 pub const LIB_ID_RGB_BURN: &str =
@@ -101,11 +106,22 @@ pub fn rgb_contract_stl() -> TypeLib {
     .unwrap()
 }
 
+/// Generates the strict type library of the [`UnicodeTicker`], which is kept out of
+/// [`rgb_contract_stl`] to leave its id unchanged.
+///
+/// Must be included in the `StandardTypes` system of any schema referencing
+/// `"RGBUnicodeTicker.UnicodeTicker"`.
+pub fn rgb_unicode_ticker_stl() -> TypeLib {
+    LibBuilder::with(libname!(LIB_NAME_RGB_UNICODE_TICKER), None)
+        .transpile::<UnicodeTicker>()
+        .compile()
+        .unwrap()
+}
+
 /// Generates the strict type library of the BFA bridge types.
 ///
 /// Must be included in the `StandardTypes` system of any schema referencing
-/// `"RGBBridge.BridgeLocation"`, `"RGBBridge.BlockNumber"`,
-/// `"RGBBridge.RejectListLocation"` or `"RGBBridge.UnicodeTicker"`.
+/// `"RGBBridge.BridgeLocation"`, `"RGBBridge.BlockNumber"` or `"RGBBridge.RejectListLocation"`.
 pub fn rgb_bridge_stl() -> TypeLib {
     LibBuilder::with(libname!(LIB_NAME_RGB_BRIDGE), [
         std_stl().to_dependency_types(),
@@ -114,7 +130,6 @@ pub fn rgb_bridge_stl() -> TypeLib {
     .transpile::<BridgeLocation>()
     .transpile::<BlockNumber>()
     .transpile::<RejectListLocation>()
-    .transpile::<UnicodeTicker>()
     .compile()
     .unwrap()
 }
@@ -124,7 +139,7 @@ pub fn rgb_bridge_stl() -> TypeLib {
 /// Must be included in the `StandardTypes` system of any schema referencing
 /// `"RGBBurn.BurnReason"`.
 pub fn rgb_burn_stl() -> TypeLib {
-    LibBuilder::with(libname!(LIB_NAME_RGB_BURN), [std_stl().to_dependency_types()])
+    LibBuilder::with(libname!(LIB_NAME_RGB_BURN), None)
         .transpile::<BurnReason>()
         .compile()
         .unwrap()
@@ -186,6 +201,12 @@ mod test {
     fn contract_lib_id() {
         let lib = rgb_contract_stl();
         assert_eq!(lib.id().to_string(), LIB_ID_RGB_CONTRACT);
+    }
+
+    #[test]
+    fn unicode_ticker_lib_id() {
+        let lib = rgb_unicode_ticker_stl();
+        assert_eq!(lib.id().to_string(), LIB_ID_RGB_UNICODE_TICKER);
     }
 
     #[test]
@@ -275,15 +296,16 @@ mod test {
 
         use crate::stl::UnicodeTicker;
 
-        let mut builder = SystemBuilder::new();
-        for lib in [std_stl(), bitcoin_stl(), rgb_contract_stl(), rgb_bridge_stl()] {
-            builder = builder.import(lib).unwrap();
-        }
-        let sys = builder.finalize().unwrap();
-        let sem_id = *sys.resolve("RGBBridge.UnicodeTicker").unwrap();
+        let sys = SystemBuilder::new()
+            .import(rgb_unicode_ticker_stl())
+            .unwrap()
+            .finalize()
+            .unwrap();
+        let sem_id = *sys.resolve("RGBUnicodeTicker.UnicodeTicker").unwrap();
         let types = sys.as_types().extract([sem_id]).unwrap();
 
-        for ticker in ["BFA", "₿TC", "ビットコイン", "🦀🦀🦀🦀🦀🦀🦀🦀"] {
+        for ticker in ["BFA", "₿TC", "ビットコイン", "🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀"]
+        {
             let ticker = UnicodeTicker::from(ticker);
             let serialized = ticker.to_strict_serialized::<{ usize::MAX }>().unwrap();
             let strict_val = types
@@ -302,11 +324,11 @@ mod test {
         use crate::stl::{UnicodeTicker, UnicodeTickerError};
 
         assert_eq!(UnicodeTicker::from_str(""), Err(UnicodeTickerError::Empty));
-        assert!(UnicodeTicker::from_str(&"🦀".repeat(8)).is_ok());
-        assert_eq!(UnicodeTicker::from_str(&"a".repeat(9)), Err(UnicodeTickerError::TooLong(9)));
+        assert!(UnicodeTicker::from_str(&"🦀".repeat(16)).is_ok());
+        assert_eq!(UnicodeTicker::from_str(&"a".repeat(17)), Err(UnicodeTickerError::TooLong(17)));
     }
 
-    /// The type system bounds the ticker by characters: 8 four-byte characters are valid, 9
+    /// The type system bounds the ticker by characters: 16 four-byte characters are valid, 17
     /// one-byte characters are not.
     #[test]
     fn unicode_ticker_type_system_bounds() {
@@ -316,25 +338,25 @@ mod test {
 
         use crate::stl::UnicodeTicker;
 
-        let mut builder = SystemBuilder::new();
-        for lib in [std_stl(), bitcoin_stl(), rgb_contract_stl(), rgb_bridge_stl()] {
-            builder = builder.import(lib).unwrap();
-        }
-        let sys = builder.finalize().unwrap();
-        let sem_id = *sys.resolve("RGBBridge.UnicodeTicker").unwrap();
+        let sys = SystemBuilder::new()
+            .import(rgb_unicode_ticker_stl())
+            .unwrap()
+            .finalize()
+            .unwrap();
+        let sem_id = *sys.resolve("RGBUnicodeTicker.UnicodeTicker").unwrap();
         let types = sys.as_types().extract([sem_id]).unwrap();
 
-        let ticker = UnicodeTicker::from_str(&"🦀".repeat(8)).unwrap();
+        let ticker = UnicodeTicker::from_str(&"🦀".repeat(16)).unwrap();
         let serialized = ticker.to_strict_serialized::<{ usize::MAX }>().unwrap();
-        assert_eq!(serialized.len(), 1 + 8 * 4);
+        assert_eq!(serialized.len(), 1 + 16 * 4);
         assert!(types.strict_deserialize_type(sem_id, &serialized).is_ok());
 
         // a ticker is encoded as the character count followed by the characters' UTF-8 bytes
         assert!(types
-            .strict_deserialize_type(sem_id, b"\x08ABCDEFGH")
+            .strict_deserialize_type(sem_id, b"\x10ABCDEFGHIJKLMNOP")
             .is_ok());
         assert!(types
-            .strict_deserialize_type(sem_id, b"\x09ABCDEFGHI")
+            .strict_deserialize_type(sem_id, b"\x11ABCDEFGHIJKLMNOPQ")
             .is_err());
         assert!(types.strict_deserialize_type(sem_id, b"\x00").is_err());
 
@@ -374,11 +396,11 @@ mod test {
         let reason = BurnReason::from(Bytes32::from_array([0xab; 32]));
         let serialized = reason.to_strict_serialized::<{ usize::MAX }>().unwrap();
 
-        let mut builder = SystemBuilder::new();
-        for lib in [std_stl(), rgb_burn_stl()] {
-            builder = builder.import(lib).unwrap();
-        }
-        let sys = builder.finalize().unwrap();
+        let sys = SystemBuilder::new()
+            .import(rgb_burn_stl())
+            .unwrap()
+            .finalize()
+            .unwrap();
         let sem_id = *sys.resolve("RGBBurn.BurnReason").unwrap();
         let types = sys.as_types().extract([sem_id]).unwrap();
         let strict_val = types
