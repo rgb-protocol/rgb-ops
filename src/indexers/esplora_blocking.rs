@@ -32,7 +32,7 @@ use rgbcore::validation::{ResolveWitness, SpvProof, WitnessResolverError, Witnes
 use rgbcore::vm::{WitnessOrd, WitnessPos};
 use rgbcore::ChainNet;
 
-use crate::indexers::ResolveSpvProof;
+use crate::indexers::{block_lookup_error, ResolveSpvProof};
 
 /// Wrapper of an esplora client, necessary to implement the foreign `ResolveWitness` trait.
 pub struct EsploraClient {
@@ -78,10 +78,16 @@ impl ResolveWitness for EsploraClient {
     fn get_block_header(&self, height: NonZeroU32) -> Result<Header, WitnessResolverError> {
         // esplora has no height-keyed header endpoint, so the height is first resolved to
         // the hash of the block occupying it in the best chain
-        let block_hash = self
-            .inner
-            .get_block_hash(height.get())
-            .map_err(|e| WitnessResolverError::ResolverIssue(None, e.to_string()))?;
+        let block_hash = self.inner.get_block_hash(height.get()).map_err(|e| {
+            // a client error response is the server answering about the height (esplora
+            // replies 404 to one beyond the tip), except for rate limiting
+            let answered = matches!(
+                &e,
+                esplora_client::Error::HttpResponse { status, .. }
+                    if (400..500).contains(status) && *status != 429
+            );
+            block_lookup_error(height, answered, || self.inner.get_height().ok().map(u64::from), e)
+        })?;
         self.inner
             .get_header_by_hash(&block_hash)
             .map_err(|e| WitnessResolverError::ResolverIssue(None, e.to_string()))
