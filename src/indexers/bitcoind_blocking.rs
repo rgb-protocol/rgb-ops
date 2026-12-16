@@ -30,7 +30,7 @@ use rgbcore::validation::{ResolveWitness, SpvProof, WitnessResolverError, Witnes
 use rgbcore::vm::{WitnessOrd, WitnessPos};
 use rgbcore::ChainNet;
 
-use crate::indexers::ResolveSpvProof;
+use crate::indexers::{block_lookup_error, ResolveSpvProof};
 
 /// Error code Bitcoin Core returns for an unknown transaction.
 const RPC_INVALID_ADDRESS_OR_KEY: i32 = -5;
@@ -210,7 +210,7 @@ impl ResolveWitness for BitcoindClient {
         let block_hash = self
             .inner
             .get_block_hash(height.get() as u64)
-            .map_err(|e| resolver_issue(None, e))?;
+            .map_err(|e| block_lookup_error(height, self.inner.get_block_count().ok(), e))?;
         self.inner
             .get_block_header(&block_hash)
             .map_err(|e| resolver_issue(None, e))

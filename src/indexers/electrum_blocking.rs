@@ -36,7 +36,7 @@ use rgbcore::validation::{ResolveWitness, SpvProof, WitnessResolverError, Witnes
 use rgbcore::vm::{WitnessOrd, WitnessPos};
 use rgbcore::ChainNet;
 
-use crate::indexers::ResolveSpvProof;
+use crate::indexers::{block_lookup_error, ResolveSpvProof};
 
 /// Wrapper of an electrum client, necessary to implement the foreign `ResolveWitness` trait.
 pub struct ElectrumClient {
@@ -219,9 +219,14 @@ impl ResolveWitness for ElectrumClient {
     }
 
     fn get_block_header(&self, height: NonZeroU32) -> Result<Header, WitnessResolverError> {
-        self.inner
-            .block_header(height.get() as usize)
-            .map_err(|e| WitnessResolverError::ResolverIssue(None, e.to_string()))
+        self.inner.block_header(height.get() as usize).map_err(|e| {
+            let tip = self
+                .inner
+                .block_headers_subscribe()
+                .ok()
+                .map(|tip| tip.height as u64);
+            block_lookup_error(height, tip, e)
+        })
     }
 }
 
