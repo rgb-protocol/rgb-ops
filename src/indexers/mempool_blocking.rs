@@ -79,62 +79,80 @@ impl ResolveSpvProof for MemPoolClient {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod test {
+    use rgbcore::vm::{WitnessOrd, WitnessPos};
+
     use super::*;
+    use crate::indexers::esplora_blocking::tests::{dumb_tx, dumb_tx_info, mock_server};
 
-    #[test]
-    fn test_mempool_client_mainnet_tx() {
-        let builder = Builder::new("https://mempool.space/api");
-        let client = super::MemPoolClient::new(builder);
-        let txid = "4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b"
-            .parse()
-            .unwrap();
-        let status = client.inner.inner.get_tx_status(&txid).unwrap();
-        assert_eq!(status.block_height, Some(0));
-        assert_eq!(status.block_time, Some(1231006505));
+    fn mock_client(path: &str, body: String) -> (MemPoolClient, std::thread::JoinHandle<String>) {
+        let (url, request) = mock_server("200 OK", body);
+        let client = MemPoolClient::new(Builder::new(&format!("{url}{path}")).timeout(5));
+        (client, request)
+    }
+
+    fn assert_request(request: std::thread::JoinHandle<String>, path: &str) {
+        let request = request.join().expect("join mock mempool server");
+        assert!(
+            request.starts_with(&format!("GET {path} HTTP/1.1")),
+            "unexpected request {request}"
+        );
     }
 
     #[test]
-    fn test_mempool_client_testnet_tx() {
-        let builder = Builder::new("https://mempool.space/testnet/api");
-        let client = super::MemPoolClient::new(builder);
+    fn checks_chain_net_under_the_base_path() {
+        for (path, chain_net, genesis_hash) in [
+            (
+                "/api",
+                ChainNet::BitcoinMainnet,
+                "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f",
+            ),
+            (
+                "/testnet/api",
+                ChainNet::BitcoinTestnet3,
+                "000000000933ea01ad0ee984209779baaec3ced90fa3f408719526f8d77f4943",
+            ),
+            (
+                "/testnet4/api",
+                ChainNet::BitcoinTestnet4,
+                "00000000da84f2bafbbc53dee25a72ae507ff4914b867c565be350b0da8bf043",
+            ),
+        ] {
+            let (client, request) = mock_client(path, genesis_hash.to_owned());
 
-        let txid = "4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b"
-            .parse()
-            .unwrap();
-        let status = client.inner.inner.get_tx_status(&txid).unwrap();
-        assert_eq!(status.block_height, Some(0));
-        assert_eq!(status.block_time, Some(1296688602));
+            client
+                .check_chain_net(chain_net)
+                .expect("matching chain net");
+
+            assert_request(request, &format!("{path}/block-height/0"));
+        }
     }
 
     #[test]
-    fn test_mempool_client_testnet4_tx() {
-        let builder = Builder::new("https://mempool.space/testnet4/api");
-        let client = super::MemPoolClient::new(builder);
-        let txid = "7aa0a7ae1e223414cb807e40cd57e667b718e42aaf9306db9102fe28912b7b4e"
-            .parse()
-            .unwrap();
-        let status = client.inner.inner.get_tx_status(&txid).unwrap();
-        assert_eq!(status.block_height, Some(0));
-        assert_eq!(status.block_time, Some(1714777860));
+    fn rejects_wrong_chain_net() {
+        let mainnet_genesis = "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f";
+        let (client, request) = mock_client("/testnet4/api", mainnet_genesis.to_owned());
+
+        let error = client
+            .check_chain_net(ChainNet::BitcoinTestnet4)
+            .expect_err("reject wrong chain net");
+
+        assert_eq!(error, WitnessResolverError::WrongChainNet);
+        assert_request(request, "/testnet4/api/block-height/0");
     }
 
     #[test]
-    fn test_mempool_client_testnet4_tx_detail() {
-        let builder = Builder::new("https://mempool.space/testnet4/api");
-        let client = super::MemPoolClient::new(builder);
-        let txid = "7aa0a7ae1e223414cb807e40cd57e667b718e42aaf9306db9102fe28912b7b4e"
-            .parse()
-            .unwrap();
-        let tx = client
-            .inner
-            .inner
-            .get_tx(&txid)
-            .expect("Failed to get tx")
-            .expect("Tx not found");
-        assert!(!tx.input.is_empty());
-        assert!(!tx.output.is_empty());
-        assert_eq!(tx.output[0].value.to_sat(), 5_000_000_000);
+    fn resolves_witness_under_the_base_path() {
+        let tx = dumb_tx(2);
+        let txid = tx.compute_txid();
+        let status = r#"{"confirmed":true,"block_height":1,"block_hash":"0000000000000000000000000000000000000000000000000000000000000000","block_time":1714777860}"#;
+        let (client, request) = mock_client("/testnet4/api", dumb_tx_info(txid, 2, status));
+
+        let resolved = client.resolve_witness(txid).expect("resolve witness");
+
+        let position = WitnessPos::bitcoin(NonZeroU32::new(1).unwrap(), 1714777860).unwrap();
+        assert_eq!(resolved, WitnessStatus::Resolved(tx, WitnessOrd::Mined(position)));
+        assert_request(request, &format!("/testnet4/api/tx/{txid}"));
     }
 }

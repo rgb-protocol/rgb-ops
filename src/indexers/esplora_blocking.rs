@@ -118,7 +118,7 @@ impl ResolveSpvProof for EsploraClient {
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests {
+pub(crate) mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::thread::{self, JoinHandle};
@@ -130,7 +130,7 @@ mod tests {
 
     const BLOCK_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
-    fn dumb_tx(version: i32) -> Transaction {
+    pub(crate) fn dumb_tx(version: i32) -> Transaction {
         Transaction {
             version: transaction::Version::non_standard(version),
             lock_time: absolute::LockTime::ZERO,
@@ -139,13 +139,15 @@ mod tests {
         }
     }
 
-    fn dumb_tx_info(txid: Txid, version: i32, status: &str) -> String {
+    pub(crate) fn dumb_tx_info(txid: Txid, version: i32, status: &str) -> String {
         format!(
             r#"{{"txid":"{txid}","version":{version},"locktime":0,"vin":[],"vout":[],"size":10,"weight":40,"status":{status},"fee":0}}"#
         )
     }
 
-    fn mock_client(status: &str, body: String) -> (EsploraClient, JoinHandle<String>) {
+    /// Serves a single HTTP response with the given status and body, returning the server URL and
+    /// a handle yielding the request it received.
+    pub(crate) fn mock_server(status: &str, body: String) -> (String, JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock Esplora server");
         let address = listener.local_addr().expect("read mock server address");
         let status = status.to_owned();
@@ -170,7 +172,11 @@ mod tests {
             .expect("write mock Esplora response");
             String::from_utf8(request).expect("Esplora request is UTF-8")
         });
-        let url = format!("http://{address}");
+        (format!("http://{address}"), handle)
+    }
+
+    fn mock_client(status: &str, body: String) -> (EsploraClient, JoinHandle<String>) {
+        let (url, handle) = mock_server(status, body);
         let client = EsploraClient {
             inner: esplora_client::Builder::new(&url)
                 .timeout(5)
