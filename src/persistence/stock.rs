@@ -131,12 +131,13 @@ pub struct UpdateRes {
 /// Outcome of checking a witness against the SPV proof stored for it.
 enum SpvCheck {
     /// The proof verifies against the block at its height in the best chain.
-    Confirmed(WitnessStatus),
+    Confirmed,
     /// There is no proof: nothing to check.
     Absent,
     /// There is a proof, but the resolver serves no block headers to check it against.
     Uncheckable,
-    /// The proof does not verify: a reorg replaced the block it points at.
+    /// The proof does not verify: a reorg replaced the block it points at, or it points
+    /// beyond the tip while the witness is mined at another height.
     Refuted,
 }
 
@@ -1186,17 +1187,23 @@ impl<S: RgbStore> Stock<S> {
         self.consume_consignment(contract, resolver)
     }
 
-    /// Resolve a witness from its SPV proof instead of fetching the TX from an indexer.
+    /// Resolve a witness from its SPV proof instead of fetching the TX from an indexer,
+    /// returning its status together with what checking the proof found.
     ///
-    /// Returns [`SpvCheck::Absent`] when there is no proof and [`SpvCheck::Uncheckable`]
-    /// when `resolver` cannot supply block headers, in both cases leaving the caller to
-    /// fall back to [`ResolveWitness::resolve_witness`].
+    /// The witness is looked up via [`ResolveWitness::resolve_witness`] when the proof
+    /// cannot confirm it: when there is no proof ([`SpvCheck::Absent`]), when `resolver`
+    /// cannot supply block headers ([`SpvCheck::Uncheckable`]) and when the proof does
+    /// not verify ([`SpvCheck::Refuted`]).
     ///
     /// The header is the one at the proof's height in the resolver's best chain, so a
-    /// reorg which moved the witness elsewhere makes the proof fail to verify, reported as
-    /// [`SpvCheck::Refuted`]. Falling back rather than reporting the witness as unresolved
-    /// lets a client with a TX indexer pick up the new position; a client without one
-    /// resolves it as unresolved anyway.
+    /// reorg which moved the witness elsewhere makes the proof fail to verify. Looking it
+    /// up rather than reporting the witness as unresolved lets a client with a TX indexer
+    /// pick up the new position; a client without one resolves it as unresolved anyway.
+    ///
+    /// A proof beyond the tip has the witness looked up too: it is refuted if the witness is
+    /// mined at another height. Otherwise the resolver may just be behind the chain the proof
+    /// was built on, so [`WitnessResolverError::NoBlockAtHeight`] is returned, leaving the
+    /// witness unresolved until the proof can be checked.
     ///
     /// Headers are memoized in `headers`, so that witnesses mined in the same block cost a
     /// single fetch over the whole pass.
@@ -1206,23 +1213,38 @@ impl<S: RgbStore> Stock<S> {
         spv_proof: Option<&SpvProof>,
         layer1: Layer1,
         headers: &mut HashMap<NonZeroU32, Header>,
-    ) -> Result<SpvCheck, WitnessResolverError> {
+    ) -> Result<(WitnessStatus, SpvCheck), WitnessResolverError> {
+        let txid = tx.compute_txid();
         let Some(proof) = spv_proof else {
-            return Ok(SpvCheck::Absent);
+            return Ok((resolver.resolve_witness(txid)?, SpvCheck::Absent));
         };
         let header = match headers.entry(proof.block_height) {
             hash_map::Entry::Occupied(e) => *e.get(),
             hash_map::Entry::Vacant(e) => match resolver.get_block_header(proof.block_height) {
                 Ok(header) => *e.insert(header),
-                Err(WitnessResolverError::NotSupported) => return Ok(SpvCheck::Uncheckable),
+                Err(WitnessResolverError::NotSupported) => {
+                    return Ok((resolver.resolve_witness(txid)?, SpvCheck::Uncheckable));
+                }
+                Err(no_block @ WitnessResolverError::NoBlockAtHeight(_)) => {
+                    let status = resolver.resolve_witness(txid)?;
+                    if !proof.contradicted_by(status.witness_ord()) {
+                        return Err(no_block);
+                    }
+                    return Ok((status, SpvCheck::Refuted));
+                }
                 Err(e) => return Err(e),
             },
         };
-        let pos = match proof.verified_pos(tx.compute_txid(), &header, layer1) {
-            Err(_) => return Ok(SpvCheck::Refuted),
-            Ok(pos) => pos.ok_or(WitnessResolverError::InvalidResolverData)?,
-        };
-        Ok(SpvCheck::Confirmed(WitnessStatus::Resolved(tx.clone(), WitnessOrd::Mined(pos))))
+        match proof.verified_pos(txid, &header, layer1) {
+            Err(_) => Ok((resolver.resolve_witness(txid)?, SpvCheck::Refuted)),
+            Ok(pos) => {
+                let pos = pos.ok_or(WitnessResolverError::InvalidResolverData)?;
+                Ok((
+                    WitnessStatus::Resolved(tx.clone(), WitnessOrd::Mined(pos)),
+                    SpvCheck::Confirmed,
+                ))
+            }
+        }
     }
 
     /// Consumes a validated consignment.
@@ -1278,7 +1300,7 @@ impl<S: RgbStore> Stock<S> {
             if statuses.contains_key(&witness_id) {
                 continue;
             }
-            let check = Self::resolve_witness_spv(
+            let (status, check) = Self::resolve_witness_spv(
                 &resolver,
                 &witness_bundle.tx,
                 witness_bundle.spv_proof.as_ref(),
@@ -1292,12 +1314,6 @@ impl<S: RgbStore> Stock<S> {
                         .insert(witness_id, (proof.clone(), matches!(check, SpvCheck::Refuted)));
                 }
             }
-            let status = match check {
-                SpvCheck::Confirmed(status) => status,
-                SpvCheck::Absent | SpvCheck::Uncheckable | SpvCheck::Refuted => resolver
-                    .resolve_witness(witness_id)
-                    .map_err(|e| StockError::WitnessUnresolved(witness_id, e))?,
-            };
             statuses.insert(witness_id, status);
         }
 
@@ -1763,26 +1779,23 @@ impl<S: RgbStore> Stock<S> {
         // when the witness has a stored SPV proof, its status is checked against
         // that proof, so that a client with no access to a TX indexer can still
         // detect a reorg affecting it
-        let spv_check = match self.store.witness_tx(id).map_err(StockError::Store)? {
+        let (status, spv_check) = match self.store.witness_tx(id).map_err(StockError::Store)? {
             Some(tx) => {
                 let proof = self
                     .store
                     .witness_spv_proof(id)
                     .map_err(StockError::Store)?;
                 Self::resolve_witness_spv(resolver, &tx, proof.as_ref(), layer1, headers)
-                    .map_err(|e| StockError::WitnessUnresolved(id, e))?
             }
-            None => SpvCheck::Absent,
-        };
-        let proof_refuted = matches!(spv_check, SpvCheck::Refuted);
-        let ord = match spv_check {
-            SpvCheck::Confirmed(status) => status,
-            SpvCheck::Absent | SpvCheck::Uncheckable | SpvCheck::Refuted => resolver
+            None => resolver
                 .resolve_witness(id)
-                .map_err(|e| StockError::WitnessUnresolved(id, e))?,
+                .map(|status| (status, SpvCheck::Absent)),
         }
-        .witness_ord();
-        Ok(WitnessOrdUpdate { ord, proof_refuted })
+        .map_err(|e| StockError::WitnessUnresolved(id, e))?;
+        Ok(WitnessOrdUpdate {
+            ord: status.witness_ord(),
+            proof_refuted: matches!(spv_check, SpvCheck::Refuted),
+        })
     }
 
     /// Stores what [`Stock::resolve_witness_ord`] resolved for a witness,

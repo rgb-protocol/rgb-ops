@@ -62,3 +62,75 @@ pub trait ResolveSpvProof {
 pub trait Indexer: ResolveWitness + ResolveSpvProof {}
 
 impl<T: ResolveWitness + ResolveSpvProof> Indexer for T {}
+
+/// The error for a failed lookup of the block at `height`.
+///
+/// `answered` tells whether the backend replied to the lookup with an error, rather than failing to
+/// reply: only then can the height be beyond the tip, which is checked against the height of the
+/// best chain returned by `tip` (`None` if fetching it failed too). A failure to reply is reported
+/// as it is, without asking the backend again, which would only repeat its retries.
+///
+/// A height beyond the tip has no block, which [`WitnessResolverError::NoBlockAtHeight`] reports
+/// as such: it is a fact about the height and not about the indexer, unlike any other failure.
+/// Checking the tip instead of reading the error of the lookup keeps this independent of how a
+/// given backend words its errors.
+#[cfg(any(
+    feature = "esplora_blocking",
+    feature = "electrum_blocking",
+    feature = "bitcoind_blocking"
+))]
+fn block_lookup_error(
+    height: std::num::NonZeroU32,
+    answered: bool,
+    tip: impl FnOnce() -> Option<u64>,
+    err: impl ToString,
+) -> WitnessResolverError {
+    if answered && tip().is_some_and(|tip| u64::from(height.get()) > tip) {
+        WitnessResolverError::NoBlockAtHeight(height)
+    } else {
+        WitnessResolverError::ResolverIssue(None, err.to_string())
+    }
+}
+
+#[cfg(test)]
+#[cfg(any(
+    feature = "esplora_blocking",
+    feature = "electrum_blocking",
+    feature = "bitcoind_blocking"
+))]
+mod test {
+    use std::num::NonZeroU32;
+
+    use super::*;
+
+    const HEIGHT: NonZeroU32 = NonZeroU32::new(100).unwrap();
+
+    fn issue() -> WitnessResolverError { WitnessResolverError::ResolverIssue(None, s!("failed")) }
+
+    #[test]
+    fn block_lookup_error_beyond_tip() {
+        assert_eq!(
+            block_lookup_error(HEIGHT, true, || Some(99), "failed"),
+            WitnessResolverError::NoBlockAtHeight(HEIGHT)
+        );
+    }
+
+    #[test]
+    fn block_lookup_error_within_tip() {
+        assert_eq!(block_lookup_error(HEIGHT, true, || Some(100), "failed"), issue());
+        assert_eq!(block_lookup_error(HEIGHT, true, || Some(101), "failed"), issue());
+    }
+
+    #[test]
+    fn block_lookup_error_without_tip() {
+        assert_eq!(block_lookup_error(HEIGHT, true, || None, "failed"), issue());
+    }
+
+    #[test]
+    fn block_lookup_error_unanswered_skips_tip() {
+        assert_eq!(
+            block_lookup_error(HEIGHT, false, || unreachable!("tip fetched"), "failed"),
+            issue()
+        );
+    }
+}
